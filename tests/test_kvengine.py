@@ -425,3 +425,327 @@ class TestWalRecord:
         assert r1.key == b"a"
         assert r2.key == b"c"
         assert r2.op == OP_DELETE
+
+
+class TestTransaction:
+    def test_txn_put_and_commit(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=4096, background_compact=False) as engine:
+            engine.put(b"existing", b"old_value")
+            with engine.begin() as txn:
+                txn.put(b"key_a", b"val_a")
+                txn.put(b"key_b", b"val_b")
+                txn.put(b"existing", b"new_value")
+            assert engine.get(b"key_a") == b"val_a"
+            assert engine.get(b"key_b") == b"val_b"
+            assert engine.get(b"existing") == b"new_value"
+
+    def test_txn_delete_and_commit(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=4096, background_compact=False) as engine:
+            engine.put(b"keep", b"v")
+            engine.put(b"remove", b"v")
+            with engine.begin() as txn:
+                txn.delete(b"remove")
+            assert engine.get(b"keep") == b"v"
+            assert engine.get(b"remove") is None
+
+    def test_txn_rollback_discards_changes(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=4096, background_compact=False) as engine:
+            engine.put(b"keep", b"v")
+            txn = engine.begin()
+            txn.put(b"ghost", b"should_not_appear")
+            txn.delete(b"keep")
+            txn.rollback()
+            assert engine.get(b"keep") == b"v"
+            assert engine.get(b"ghost") is None
+
+    def test_txn_context_manager_exception_rolls_back(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=4096, background_compact=False) as engine:
+            engine.put(b"keep", b"v")
+            try:
+                with engine.begin() as txn:
+                    txn.put(b"ghost", b"nope")
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+            assert engine.get(b"keep") == b"v"
+            assert engine.get(b"ghost") is None
+
+    def test_txn_sees_its_own_writes(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=4096, background_compact=False) as engine:
+            with engine.begin() as txn:
+                txn.put(b"x", b"1")
+                assert txn.get(b"x") == b"1"
+                txn.delete(b"x")
+                assert txn.get(b"x") is None
+
+    def test_txn_batch_atomicity(self, tmpdir):
+        with KVEngine(tmpdir, memtable_size=64, background_compact=False) as engine:
+            with engine.begin() as txn:
+                for i in range(20):
+                    txn.put(f"batch_{i:04d}".encode(), f"val_{i}".encode())
+            for i in range(20):
+                val = engine.get(f"batch_{i:04d}".encode())
+                assert val == f"val_{i}".encode(), f"Missing batch_{i:04d}"
+
+
+class TestTxnDurability:
+    def test_committed_data_survives_reopen(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        with engine.begin() as txn:
+            txn.put(b"persist_a", b"val_a")
+            txn.put(b"persist_b", b"val_b")
+        engine.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine2.get(b"persist_a") == b"val_a"
+        assert engine2.get(b"persist_b") == b"val_b"
+        engine2.close()
+
+    def test_committed_with_flush_survives_reopen(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        with engine.begin() as txn:
+            for i in range(30):
+                txn.put(f"flush_{i:04d}".encode(), f"val_{i}".encode())
+        engine.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        for i in range(30):
+            val = engine2.get(f"flush_{i:04d}".encode())
+            assert val == f"val_{i}".encode(), f"Missing flush_{i:04d}"
+        engine2.close()
+
+    def test_uncommitted_crash_not_visible(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        engine.put(b"committed", b"yes")
+
+        txn = engine.begin()
+        txn.put(b"secret", b"should_disappear")
+        txn.put(b"another_secret", b"should_also_disappear")
+
+        engine._wal.close()
+        engine._disk_manager.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine2.get(b"committed") == b"yes"
+        assert engine2.get(b"secret") is None
+        assert engine2.get(b"another_secret") is None
+        engine2.close()
+
+    def test_partial_txn_crash_not_visible(self, tmpdir):
+        from kvengine.wal import OP_BEGIN, OP_PUT, TXN_ID_NONE
+
+        path = os.path.join(tmpdir, "wal.log")
+        wal = WAL(path)
+        wal.append_put(b"good_k", b"good_v")
+        wal.append_begin(42)
+        wal.append_put(b"bad_k1", b"bad_v1", txn_id=42)
+        wal.append_put(b"bad_k2", b"bad_v2", txn_id=42)
+        wal.close()
+
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine.get(b"good_k") == b"good_v"
+        assert engine.get(b"bad_k1") is None
+        assert engine.get(b"bad_k2") is None
+        engine.close()
+
+    def test_aborted_txn_not_visible_after_recover(self, tmpdir):
+        from kvengine.wal import OP_BEGIN, OP_COMMIT, OP_ABORT
+
+        path = os.path.join(tmpdir, "wal.log")
+        wal = WAL(path)
+        wal.append_begin(1)
+        wal.append_put(b"aborted_k", b"aborted_v", txn_id=1)
+        wal.append_abort(1)
+        wal.append_begin(2)
+        wal.append_put(b"committed_k", b"committed_v", txn_id=2)
+        wal.append_commit(2)
+        wal.close()
+
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine.get(b"aborted_k") is None
+        assert engine.get(b"committed_k") == b"committed_v"
+        engine.close()
+
+
+class TestConcurrentWithCompaction:
+    def test_concurrent_rw_during_compaction(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+        errors = []
+        stop = threading.Event()
+        written_values = {}
+        w_lock = threading.Lock()
+
+        def writer(start, count):
+            try:
+                for i in range(start, start + count):
+                    key = f"w{start}_{i:05d}".encode()
+                    val = f"val_{i}".encode()
+                    engine.put(key, val)
+                    with w_lock:
+                        written_values[key] = val
+            except Exception as e:
+                errors.append(("writer", e))
+
+        def reader():
+            try:
+                end_time = time.time() + 3.0
+                while time.time() < end_time and not stop.is_set():
+                    with w_lock:
+                        items = list(written_values.items())
+                    for k, expected in items:
+                        actual = engine.get(k)
+                        if actual is not None and actual != expected:
+                            errors.append(
+                                f"reader mismatch: {k} expected {expected} got {actual}"
+                            )
+                    time.sleep(0.01)
+            except Exception as e:
+                errors.append(("reader", e))
+
+        writer_threads = []
+        for t in range(3):
+            th = threading.Thread(target=writer, args=(t * 30, 30))
+            writer_threads.append(th)
+            th.start()
+
+        reader_threads = []
+        for t in range(2):
+            th = threading.Thread(target=reader)
+            reader_threads.append(th)
+            th.start()
+
+        for th in writer_threads:
+            th.join()
+        stop.set()
+        for th in reader_threads:
+            th.join(timeout=5.0)
+
+        assert len(errors) == 0, f"Errors: {errors}"
+
+        with w_lock:
+            final_items = list(written_values.items())
+        for k, v in final_items:
+            actual = engine.get(k)
+            assert actual == v, f"Final check failed: {k}"
+
+        engine.close()
+
+    def test_compaction_does_not_block_puts(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        latencies = []
+
+        def do_puts(n, tag):
+            for i in range(n):
+                t0 = time.time()
+                engine.put(f"{tag}_{i:05d}".encode(), b"x" * 16)
+                latencies.append(time.time() - t0)
+
+        threads = [
+            threading.Thread(target=do_puts, args=(40, "a")),
+            threading.Thread(target=do_puts, args=(40, "b")),
+            threading.Thread(target=do_puts, args=(40, "c")),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        slow_puts = [l for l in latencies if l > 0.5]
+        assert len(slow_puts) < len(latencies) * 0.1, (
+            f"Too many slow puts: {len(slow_puts)}/{len(latencies)}, "
+            f"max={max(latencies):.3f}s"
+        )
+
+        engine.close()
+
+    def test_txn_and_compaction_together(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        errors = []
+
+        def txn_writer():
+            try:
+                for batch in range(10):
+                    with engine.begin() as txn:
+                        for i in range(5):
+                            txn.put(
+                                f"txn_{batch}_{i:03d}".encode(),
+                                f"v_{batch}_{i}".encode(),
+                            )
+            except Exception as e:
+                errors.append(e)
+
+        def plain_writer():
+            try:
+                for i in range(50):
+                    engine.put(f"plain_{i:03d}".encode(), f"pv_{i}".encode())
+            except Exception as e:
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=txn_writer),
+            threading.Thread(target=txn_writer),
+            threading.Thread(target=plain_writer),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+
+        assert len(errors) == 0, f"Errors: {errors}"
+
+        for batch in range(10):
+            for i in range(5):
+                key = f"txn_{batch}_{i:03d}".encode()
+                val = engine.get(key)
+                assert val is not None, f"Missing txn key: {key}"
+        for i in range(50):
+            key = f"plain_{i:03d}".encode()
+            val = engine.get(key)
+            assert val is not None, f"Missing plain key: {key}"
+
+        engine.close()
+
+
+class TestWALTxnMarkers:
+    def test_recover_committed_only(self, tmpdir):
+        from kvengine.wal import WAL, OP_BEGIN, OP_COMMIT
+
+        path = os.path.join(tmpdir, "wal.log")
+        wal = WAL(path)
+        wal.append_begin(1)
+        wal.append_put(b"a", b"1", txn_id=1)
+        wal.append_commit(1)
+        wal.append_begin(2)
+        wal.append_put(b"b", b"2", txn_id=2)
+        wal.close()
+
+        records = wal.recover_committed()
+        ops = [(r.op, r.key, r.value, r.txn_id) for r in records]
+        assert (OP_PUT, b"a", b"1", 1) in ops
+        assert not any(r[1] == b"b" for r in ops)
