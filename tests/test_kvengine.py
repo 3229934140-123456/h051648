@@ -749,3 +749,347 @@ class TestWALTxnMarkers:
         ops = [(r.op, r.key, r.value, r.txn_id) for r in records]
         assert (OP_PUT, b"a", b"1", 1) in ops
         assert not any(r[1] == b"b" for r in ops)
+
+
+class TestWALTruncationSafety:
+    def test_committed_txn_survives_interleaved_flush_crash(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        engine.put(b"bg1", b"v1")
+        engine.put(b"bg2", b"v2")
+        txn = engine.begin()
+        txn.put(b"txn_key1", b"txn_val1")
+        txn.put(b"txn_key2", b"txn_val2")
+        for i in range(20):
+            engine.put(f"fill_{i:04d}".encode(), b"x" * 10)
+        txn.commit()
+        engine._wal.close()
+        engine._disk_manager.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine2.get(b"txn_key1") == b"txn_val1"
+        assert engine2.get(b"txn_key2") == b"txn_val2"
+        assert engine2.get(b"bg1") == b"v1"
+        engine2.close()
+
+    def test_plain_put_flush_does_not_erase_committed_txn(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        txn = engine.begin()
+        txn.put(b"secret_a", b"val_a")
+        txn.commit()
+        for i in range(20):
+            engine.put(f"flood_{i:04d}".encode(), b"x" * 10)
+        assert engine.get(b"secret_a") == b"val_a"
+        engine._wal.close()
+        engine._disk_manager.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine2.get(b"secret_a") == b"val_a"
+        engine2.close()
+
+    def test_truncate_to_committed_keeps_committed_deletes_uncommitted(self, tmpdir):
+        from kvengine.wal import WAL, OP_BEGIN, OP_COMMIT
+
+        path = os.path.join(tmpdir, "wal.log")
+        wal = WAL(path)
+        wal.append_begin(1)
+        wal.append_put(b"committed_k", b"committed_v", txn_id=1)
+        wal.append_commit(1)
+        wal.append_begin(2)
+        wal.append_put(b"uncommitted_k", b"uncommitted_v", txn_id=2)
+        wal.truncate_to_committed()
+        wal.close()
+
+        wal2 = WAL(path)
+        records = wal2.recover_committed()
+        wal2.close()
+        assert any(r.key == b"committed_k" for r in records)
+        assert not any(r.key == b"uncommitted_k" for r in records)
+
+
+class TestTxnIDUniqueness:
+    def test_txn_ids_never_repeat_across_restarts(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        txn1 = engine.begin()
+        txn1.put(b"k1", b"v1")
+        txn1.commit()
+        engine.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        txn2 = engine2.begin()
+        assert txn2.txn_id > txn1.txn_id, f"txn_id repeated: {txn2.txn_id} <= {txn1.txn_id}"
+        txn2.put(b"k2", b"v2")
+        txn2.commit()
+        engine2.close()
+
+    def test_old_uncommitted_cannot_collide_with_new_committed(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        txn1 = engine.begin()
+        txn1.put(b"ghost", b"should_not_appear")
+        engine._wal.close()
+        engine._disk_manager.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        txn2 = engine2.begin()
+        txn2.put(b"real", b"should_appear")
+        txn2.commit()
+        assert engine2.get(b"ghost") is None
+        assert engine2.get(b"real") == b"should_appear"
+        engine2.close()
+
+    def test_multiple_crash_restart_cycles(self, tmpdir):
+        for cycle in range(3):
+            engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+            with engine.begin() as txn:
+                txn.put(f"cycle_{cycle}".encode(), f"val_{cycle}".encode())
+            for i in range(10):
+                engine.put(f"fill_{cycle}_{i:04d}".encode(), b"x" * 10)
+            engine._wal.close()
+            engine._disk_manager.close()
+
+        engine_final = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        for cycle in range(3):
+            val = engine_final.get(f"cycle_{cycle}".encode())
+            assert val == f"val_{cycle}".encode(), f"cycle_{cycle} missing"
+        engine_final.close()
+
+
+class TestReadDuringCompaction:
+    def test_get_returns_consistent_result_during_compaction(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        for i in range(50):
+            engine.put(f"key_{i:04d}".encode(), f"val_{i}".encode())
+
+        errors = []
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set():
+                for i in range(50):
+                    val = engine.get(f"key_{i:04d}".encode())
+                    if val is not None and val != f"val_{i}".encode():
+                        errors.append(f"key_{i:04d} got {val}")
+                time.sleep(0.001)
+
+        threads = [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+
+        for i in range(50, 100):
+            engine.put(f"key_{i:04d}".encode(), f"val_{i}".encode())
+
+        time.sleep(3.0)
+        stop.set()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert len(errors) == 0, f"Read errors during compaction: {errors}"
+        engine.close()
+
+    def test_scan_returns_valid_data_during_compaction(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        for i in range(30):
+            engine.put(f"key_{i:04d}".encode(), f"val_{i}".encode())
+
+        errors = []
+        stop = threading.Event()
+
+        def scanner():
+            while not stop.is_set():
+                try:
+                    items = engine.scan()
+                    keys_seen = {k for k, v in items}
+                    for i in range(30):
+                        key = f"key_{i:04d}".encode()
+                        if key in keys_seen:
+                            val = dict(items).get(key)
+                            if val is not None and val != f"val_{i}".encode():
+                                errors.append(f"scan mismatch: {key} -> {val}")
+                except Exception as e:
+                    errors.append(f"scan exception: {e}")
+                time.sleep(0.01)
+
+        th = threading.Thread(target=scanner)
+        th.start()
+
+        for i in range(30, 80):
+            engine.put(f"key_{i:04d}".encode(), f"val_{i}".encode())
+
+        time.sleep(3.0)
+        stop.set()
+        th.join(timeout=5.0)
+
+        assert len(errors) == 0, f"Scan errors during compaction: {errors}"
+        engine.close()
+
+
+class TestTxnCommitNoBlockOnCompaction:
+    def test_txn_commit_latency_with_compaction(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        for i in range(40):
+            engine.put(f"warmup_{i:04d}".encode(), b"x" * 20)
+
+        commit_times = []
+
+        def txn_committer():
+            for batch in range(5):
+                t0 = time.time()
+                with engine.begin() as txn:
+                    for i in range(3):
+                        txn.put(f"txn_{batch}_{i}".encode(), f"v_{batch}_{i}".encode())
+                commit_times.append(time.time() - t0)
+
+        def background_writer():
+            for i in range(60):
+                engine.put(f"bg_{i:04d}".encode(), b"y" * 20)
+
+        threads = [
+            threading.Thread(target=txn_committer),
+            threading.Thread(target=background_writer),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30.0)
+
+        slow_commits = [t for t in commit_times if t > 1.0]
+        assert len(slow_commits) == 0, f"Slow txn commits: {slow_commits}"
+
+        for batch in range(5):
+            for i in range(3):
+                val = engine.get(f"txn_{batch}_{i}".encode())
+                assert val == f"v_{batch}_{i}".encode()
+        engine.close()
+
+    def test_put_get_respond_during_heavy_compaction(self, tmpdir):
+        import threading
+        import time
+
+        engine = KVEngine(
+            tmpdir,
+            memtable_size=64,
+            compact_threshold=3,
+            background_compact=True,
+        )
+
+        latencies = []
+        stop = threading.Event()
+
+        def writer():
+            for i in range(200):
+                t0 = time.time()
+                engine.put(f"put_{i:05d}".encode(), b"x" * 16)
+                latencies.append(time.time() - t0)
+                if stop.is_set():
+                    break
+
+        def reader():
+            while not stop.is_set():
+                for i in range(50):
+                    engine.get(f"put_{i:05d}".encode())
+                time.sleep(0.001)
+
+        w = threading.Thread(target=writer)
+        r = threading.Thread(target=reader, daemon=True)
+        w.start()
+        r.start()
+        w.join(timeout=30.0)
+        stop.set()
+        r.join(timeout=5.0)
+
+        if latencies:
+            slow = [l for l in latencies if l > 0.5]
+            assert len(slow) < len(latencies) * 0.1, (
+                f"Too many slow puts: {len(slow)}/{len(latencies)}, max={max(latencies):.3f}s"
+            )
+        engine.close()
+
+
+class TestTombstoneNoResurrection:
+    def test_deleted_key_stays_none_after_partial_compaction(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, compact_threshold=3, background_compact=False)
+        engine.put(b"resurrect", b"old_val")
+        engine.delete(b"resurrect")
+        assert engine.get(b"resurrect") is None
+
+        engine._compactor.maybe_compact()
+        assert engine.get(b"resurrect") is None
+
+        for i in range(20):
+            engine.put(f"fill_{i:04d}".encode(), b"x" * 10)
+        engine._compactor.maybe_compact()
+        assert engine.get(b"resurrect") is None
+        engine.close()
+
+    def test_delete_survives_crash_and_recovery(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        engine.put(b"will_delete", b"initial")
+        engine.delete(b"will_delete")
+        assert engine.get(b"will_delete") is None
+        engine._wal.close()
+        engine._disk_manager.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=4096, background_compact=False)
+        assert engine2.get(b"will_delete") is None
+        engine2._compactor.maybe_compact()
+        assert engine2.get(b"will_delete") is None
+        engine2.close()
+
+    def test_delete_survives_multiple_compaction_rounds(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, compact_threshold=3, background_compact=False)
+        engine.put(b"zombie", b"alive")
+        engine.delete(b"zombie")
+
+        for i in range(50):
+            engine.put(f"data_{i:04d}".encode(), f"v{i}".encode())
+        engine._compactor.maybe_compact()
+        assert engine.get(b"zombie") is None
+
+        for i in range(50, 100):
+            engine.put(f"data_{i:04d}".encode(), f"v{i}".encode())
+        engine._compactor.maybe_compact()
+        assert engine.get(b"zombie") is None
+
+        engine.close()
+
+    def test_delete_then_write_many_then_restart(self, tmpdir):
+        engine = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        engine.put(b"cycle", b"first")
+        engine.delete(b"cycle")
+        for i in range(30):
+            engine.put(f"pad_{i:04d}".encode(), b"x" * 10)
+        engine._compactor.maybe_compact()
+        assert engine.get(b"cycle") is None
+        engine.close()
+
+        engine2 = KVEngine(tmpdir, memtable_size=64, background_compact=False)
+        assert engine2.get(b"cycle") is None
+        engine2._compactor.maybe_compact()
+        assert engine2.get(b"cycle") is None
+        engine2.close()

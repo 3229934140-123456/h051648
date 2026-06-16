@@ -45,7 +45,6 @@ class KVEngine:
         self._lock = threading.RLock()
         self._flush_lock = threading.Lock()
         self._closed = False
-        self._next_txn_id = 1
         self._active_txns: dict[int, Transaction] = {}
 
         self._recover()
@@ -62,6 +61,7 @@ class KVEngine:
                 self._active_memtable.put(rec.key, rec.value)
             elif rec.op == OP_DELETE:
                 self._active_memtable.delete(rec.key)
+        self._wal.truncate_to_committed()
         if self._active_memtable.is_full():
             self._freeze_and_flush()
 
@@ -74,11 +74,10 @@ class KVEngine:
             )
 
     def begin(self) -> Transaction:
-        with self._lock:
-            txn_id = self._next_txn_id
-            self._next_txn_id += 1
+        txn_id = self._disk_manager.get_next_txn_id()
         txn = Transaction(self, txn_id)
-        self._active_txns[txn_id] = txn
+        with self._lock:
+            self._active_txns[txn_id] = txn
         return txn
 
     def _end_txn(self, txn_id: int):
@@ -134,8 +133,6 @@ class KVEngine:
             self._disk_manager.flush_items(items, level=0)
             self._frozen_memtables.remove(frozen)
 
-        self._wal.reset()
-
     def close(self):
         if self._closed:
             return
@@ -159,6 +156,7 @@ class KVEngine:
                 if items:
                     self._disk_manager.flush_items(items, level=0)
             self._frozen_memtables.clear()
+            self._wal.reset()
             self._wal.close()
             self._disk_manager.close()
 

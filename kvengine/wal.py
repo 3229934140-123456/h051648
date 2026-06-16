@@ -26,7 +26,7 @@ class WalRecord:
         value: bytes = b"",
     ):
         self.op = op
-        if isinstance(txn_id_or_key, (int,)):
+        if isinstance(txn_id_or_key, int):
             self.txn_id = txn_id_or_key
             self.key = key_or_value
             self.value = value
@@ -169,6 +169,20 @@ class WAL:
                 elif rec.txn_id in committed:
                     result.append(rec)
         return result
+
+    def truncate_to_committed(self):
+        committed = self.recover_committed()
+        with self._lock:
+            self._fd.close()
+            with open(self._path, "wb") as f:
+                for rec in committed:
+                    if rec.op == OP_PUT:
+                        f.write(_encode_record(WalRecord(OP_PUT, TXN_ID_NONE, rec.key, rec.value)))
+                    elif rec.op == OP_DELETE:
+                        f.write(_encode_record(WalRecord(OP_DELETE, TXN_ID_NONE, rec.key)))
+                f.flush()
+                os.fsync(f.fileno())
+            self._fd = open(self._path, "ab+")
 
     def close(self):
         with self._lock:

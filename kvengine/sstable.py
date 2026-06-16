@@ -1,5 +1,6 @@
 import struct
 import os
+import threading
 from typing import Optional
 
 from kvengine.memtable import TOMBSTONE
@@ -52,6 +53,7 @@ class SSTableReader:
     def __init__(self, path: str):
         self._path = path
         self._fd = open(path, "rb")
+        self._lock = threading.Lock()
         self._index_offset: int = 0
         self._sparse_index: list[tuple[bytes, int, int]] = []
         self._load_footer_and_index()
@@ -81,38 +83,40 @@ class SSTableReader:
             pos += INDEX_ENTRY_SIZE + key_len
 
     def get(self, key: bytes) -> Optional[bytes]:
-        lo, hi = 0, len(self._sparse_index)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if self._sparse_index[mid][0] < key:
-                lo = mid + 1
-            else:
-                hi = mid
-        if lo < len(self._sparse_index) and self._sparse_index[lo][0] == key:
-            _, data_offset, data_len = self._sparse_index[lo]
-            self._fd.seek(data_offset)
-            entry_data = self._fd.read(data_len)
-            k_len, v_len = struct.unpack("!II", entry_data[:8])
-            v = entry_data[8 + k_len : 8 + k_len + v_len]
-            if v == TOMBSTONE:
-                return TOMBSTONE
-            return v
-        return None
+        with self._lock:
+            lo, hi = 0, len(self._sparse_index)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if self._sparse_index[mid][0] < key:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < len(self._sparse_index) and self._sparse_index[lo][0] == key:
+                _, data_offset, data_len = self._sparse_index[lo]
+                self._fd.seek(data_offset)
+                entry_data = self._fd.read(data_len)
+                k_len, v_len = struct.unpack("!II", entry_data[:8])
+                v = entry_data[8 + k_len : 8 + k_len + v_len]
+                if v == TOMBSTONE:
+                    return TOMBSTONE
+                return v
+            return None
 
     def iter_all(self) -> list[tuple[bytes, bytes]]:
-        result = []
-        self._fd.seek(0)
-        pos = 0
-        while pos < self._index_offset:
-            header = self._fd.read(8)
-            if not header or len(header) < 8:
-                break
-            k_len, v_len = struct.unpack("!II", header)
-            k = self._fd.read(k_len)
-            v = self._fd.read(v_len)
-            result.append((k, v))
-            pos += 8 + k_len + v_len
-        return result
+        with self._lock:
+            result = []
+            self._fd.seek(0)
+            pos = 0
+            while pos < self._index_offset:
+                header = self._fd.read(8)
+                if not header or len(header) < 8:
+                    break
+                k_len, v_len = struct.unpack("!II", header)
+                k = self._fd.read(k_len)
+                v = self._fd.read(v_len)
+                result.append((k, v))
+                pos += 8 + k_len + v_len
+            return result
 
     def close(self):
         self._fd.close()

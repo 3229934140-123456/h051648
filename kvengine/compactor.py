@@ -21,7 +21,6 @@ class Compactor:
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._compact_lock = threading.Lock()
-        self._on_compact_complete = None
 
     def maybe_compact(self):
         with self._compact_lock:
@@ -38,7 +37,9 @@ class Compactor:
         for meta in tables_to_compact:
             readers.append(SSTableReader(meta.path))
 
-        merged = self._merge_readers(readers)
+        max_existing_level = self._dm.max_level()
+        is_bottommost = 0 >= max_existing_level
+        merged = self._merge_readers(readers, drop_tombstones=is_bottommost)
 
         for r in readers:
             r.close()
@@ -54,7 +55,11 @@ class Compactor:
 
         self._check_higher_levels()
 
-    def _merge_readers(self, readers: list[SSTableReader]) -> list[tuple[bytes, bytes]]:
+    def _merge_readers(
+        self,
+        readers: list[SSTableReader],
+        drop_tombstones: bool = False,
+    ) -> list[tuple[bytes, bytes]]:
         heap: list[tuple[bytes, int, int]] = []
         iters: list[list[tuple[bytes, bytes]]] = []
         for i, reader in enumerate(readers):
@@ -68,15 +73,15 @@ class Compactor:
             key, reader_idx, item_idx = heapq.heappop(heap)
             val = iters[reader_idx][item_idx][1]
             if key not in merged:
-                if val != TOMBSTONE:
-                    merged[key] = val
-                else:
-                    merged[key] = TOMBSTONE
+                merged[key] = val
             next_idx = item_idx + 1
             if next_idx < len(iters[reader_idx]):
                 heapq.heappush(heap, (iters[reader_idx][next_idx][0], reader_idx, next_idx))
 
-        result = [(k, v) for k, v in sorted(merged.items()) if v != TOMBSTONE]
+        if drop_tombstones:
+            result = [(k, v) for k, v in sorted(merged.items()) if v is not TOMBSTONE]
+        else:
+            result = [(k, v) for k, v in sorted(merged.items())]
         return result
 
     def _build_sst(self, items: list[tuple[bytes, bytes]], level: int) -> tuple[str, int]:
@@ -104,7 +109,9 @@ class Compactor:
             readers = []
             for meta in tables:
                 readers.append(SSTableReader(meta.path))
-            merged = self._merge_readers(readers)
+            max_existing_level = self._dm.max_level()
+            is_bottommost = level >= max_existing_level
+            merged = self._merge_readers(readers, drop_tombstones=is_bottommost)
             for r in readers:
                 r.close()
             next_level = level + 1

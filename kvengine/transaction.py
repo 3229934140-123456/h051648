@@ -39,6 +39,7 @@ class Transaction:
         return self._engine.get(key)
 
     def commit(self):
+        should_compact = False
         with self._lock:
             if self._state != "active":
                 raise RuntimeError(f"Transaction is {self._state}, cannot commit")
@@ -56,11 +57,14 @@ class Transaction:
                         self._engine._active_memtable.put(key, value)
                 if self._engine._active_memtable.is_full():
                     self._engine._freeze_and_flush()
-                    self._engine._compactor.maybe_compact()
+                    should_compact = True
 
             self._engine._wal.append_commit(self._txn_id)
             self._state = "committed"
             self._engine._end_txn(self._txn_id)
+
+        if should_compact:
+            self._engine._compactor.maybe_compact()
 
     def rollback(self):
         with self._lock:
